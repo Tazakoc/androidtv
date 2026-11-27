@@ -48,6 +48,7 @@ public final class VideoPlane {
     private static SurfaceView view;
     private static SubtitleView subs;
     private static final Handler ui = new Handler(Looper.getMainLooper());
+    private static final String UA = "StremioOrigin/1.1 (Android TV)";
     /* for the native side: 0 idle, 1 loading, 2 playing, 3 paused, 4 buffering, 5 ended, 6 error (VidState) */
     private static volatile long state, pos, dur, buf, vw, vh, firstFrame, hasMedia, seeking, fpsm, unsup, changed;
     private static volatile String error = "", hdr = "";
@@ -116,7 +117,7 @@ public final class VideoPlane {
         DefaultLoadControl lc = new DefaultLoadControl.Builder()
             .setBufferDurationsMs(bufMb <= 12 ? 8000 : 15000, bufMb <= 12 ? 20000 : 50000, 1500, 3000).setTargetBufferBytes(bufBytes).setPrioritizeTimeOverSizeThresholds(false).build();
         DefaultHttpDataSource.Factory http = new DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)
-            .setUserAgent("StremioOrigin/1.1 (Android TV)").setConnectTimeoutMs(20000).setReadTimeoutMs(30000);
+            .setUserAgent(UA).setConnectTimeoutMs(20000).setReadTimeoutMs(30000);
         DefaultExtractorsFactory ex = new DefaultExtractorsFactory().setConstantBitrateSeekingEnabled(true);
         DefaultMediaSourceFactory msf = new DefaultMediaSourceFactory(new DefaultDataSource.Factory(a, http), new MkvSeekHead.Factory(ex)); /* (Matroska: an index listed in a second SeekHead found too) */
         player = new ExoPlayer.Builder(a, rf).setTrackSelector(selector).setLoadControl(lc).setMediaSourceFactory(msf)
@@ -235,7 +236,9 @@ public final class VideoPlane {
         droppedFilm = 0; state = 1; firstFrame = 0; hasMedia = 1; error = ""; hdr = ""; vw = vh = 0; pos = startMs; dur = 0; buf = 0; unsup = 0; seeking = 0; changed = 1;
         audioLines = ""; textLines = ""; audioCur = -1; wantPlay = true; live = isLive;
         MainActivity.keepScreen(true);
-        run(() -> {
+        final int seq = loadSeq.incrementAndGet(); lastMime = null;
+        final Runnable go = () -> {
+            if (seq != loadSeq.get()) return;   /* (another load or an unload came while its type was asked) */
             ensure(); if (player == null) { state = 6; error = "no player"; return; }
             /* no subtitle of the file's own until the app picks one (a track flagged "default" was shown by itself) */
             DefaultTrackSelector.Parameters.Builder pb = selector.buildUponParameters().clearOverridesOfType(C.TRACK_TYPE_TEXT).setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true);
@@ -245,15 +248,59 @@ public final class VideoPlane {
             MainActivity a = MainActivity.self;
             if (film) pb.clearViewportSizeConstraints(); else if (a != null) pb.setViewportSizeToPhysicalDisplaySize(a, true);
             selector.setParameters(pb);
-            MediaItem.Builder b = new MediaItem.Builder().setUri(Uri.parse(url));
+            MediaItem.Builder b = new MediaItem.Builder().setUri(Uri.parse(url)); if (lastMime != null) b.setMimeType(lastMime);
             if (isLive) b.setLiveConfiguration(new MediaItem.LiveConfiguration.Builder().build());
             player.setVolume(volTarget / 100f);
             if (startMs > 0) player.setMediaItem(b.build(), startMs); else player.setMediaItem(b.build());
             player.setPlayWhenReady(true); player.prepare();
             cues(java.util.Collections.emptyList());
-        });
+        };
+        if (!wantsProbe(url)) { run(go); return; }
+        new Thread(() -> { final String m = probeMime(url);
+            MainActivity.log("[video] the address names no type: the server says " + (m != null ? m : "not a playlist (loaded as a file)"));
+            ui.post(() -> { if (seq != loadSeq.get()) return; lastMime = m; go.run(); }); }, "probe").start();
+    }
+    /* an address that names no media type (an addon's /link/<id> redirecting to an HLS playlist, Greflix): Media3 guesses
+       the type from the address alone and took such a playlist for a file (ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED), so
+       the server is asked first. lastMime: what it said, for lastUrl (null: no type given, Media3 guesses as before) */
+    private static final java.util.concurrent.atomic.AtomicInteger loadSeq = new java.util.concurrent.atomic.AtomicInteger();
+    private static volatile String lastMime;
+    private static final String FILE_EXTS = " m3u8 m3u mpd mkv mp4 m4v mov webm avi ts m2ts mts mpg mpeg wmv flv 3gp mp3 aac m4a flac ogg opus wav ac3 eac3 ";
+    /* the local torrent server's addresses are never asked (only the proxy's /s/ ones, which carry the addon's name):
+       a remote streaming server's are, and wait for their first bytes (at most the 5 s read timeout) before the load */
+    private static boolean wantsProbe(String url) {
+        Uri u = Uri.parse(url); String s = u.getScheme(), h = u.getHost(), p = u.getPath();
+        if (h == null || !("http".equalsIgnoreCase(s) || "https".equalsIgnoreCase(s))) return false;
+        if ((h.equals("127.0.0.1") || h.equals("localhost")) && (p == null || !p.startsWith("/s/"))) return false;
+        String seg = u.getLastPathSegment(); int dot = seg == null ? -1 : seg.lastIndexOf('.');
+        return dot < 0 || !FILE_EXTS.contains(" " + seg.substring(dot + 1).toLowerCase(java.util.Locale.ROOT) + " ");
+    }
+    /* the type the server gives after its redirects (by Content-Type, else a playlist's first line); null: not HLS or DASH */
+    private static String probeMime(String url) {
+        try {
+            String u = url;
+            for (int hop = 0; hop < 6; hop++) {
+                java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(u).openConnection();
+                c.setInstanceFollowRedirects(false); c.setConnectTimeout(5000); c.setReadTimeout(5000); c.setRequestProperty("User-Agent", UA);
+                try {
+                    int code = c.getResponseCode();
+                    if (code >= 300 && code < 400) { String loc = c.getHeaderField("Location"); if (loc == null) return null; u = new java.net.URL(new java.net.URL(u), loc).toString(); continue; }
+                    if (code >= 400) return null;
+                    String ct = c.getContentType() == null ? "" : c.getContentType().toLowerCase(java.util.Locale.ROOT);
+                    if (ct.contains("mpegurl")) return MimeTypes.APPLICATION_M3U8;
+                    if (ct.contains("dash+xml")) return MimeTypes.APPLICATION_MPD;
+                    if (ct.startsWith("video/") || ct.startsWith("audio/")) return null;
+                    byte[] b = new byte[10]; int n = 0; java.io.InputStream in = c.getInputStream();
+                    while (n < b.length) { int k = in.read(b, n, b.length - n); if (k < 0) break; n += k; }
+                    String head = new String(b, 0, n, "UTF-8"); if (head.startsWith("﻿")) head = head.substring(1);
+                    return head.startsWith("#EXTM3U") ? MimeTypes.APPLICATION_M3U8 : null;
+                } finally { c.disconnect(); }
+            }
+        } catch (Throwable t) { MainActivity.log("[video] asking the address's type failed: " + t); }
+        return null;
     }
     public static void unload() {
+        loadSeq.incrementAndGet();
         state = 0; hasMedia = 0; firstFrame = 0; changed = 1; MainActivity.keepScreen(false); restoreMode();
         run(() -> { if (player != null) { player.stop(); player.clearMediaItems(); } cues(java.util.Collections.emptyList()); });
     }
@@ -340,7 +387,7 @@ public final class VideoPlane {
             if (!up && (!known || fits(curHz, fps))) return;
             /* a film file (not live, not HLS or DASH: those streams are often 50 or 60 fps when they do not say) */
             String u = lastUrl != null ? lastUrl.toLowerCase(java.util.Locale.ROOT) : "";
-            boolean fileFilm = !live && !u.contains(".m3u8") && !u.contains(".mpd") && !u.contains("/hls") && !u.contains("/dash");
+            boolean fileFilm = !live && lastMime == null && !u.contains(".m3u8") && !u.contains(".mpd") && !u.contains("/hls") && !u.contains("/dash");
             int bestScore = -1;
             for (android.view.Display.Mode m : d.getSupportedModes()) {
                 int h = Math.min(m.getPhysicalWidth(), m.getPhysicalHeight()); float hz = m.getRefreshRate();
@@ -385,7 +432,7 @@ public final class VideoPlane {
         if (!freed || lastUrl == null) return; freed = false; final String u = lastUrl; final long at = freedPos; final boolean lv = live;
         MainActivity.log("[video] the app is seen again: the film loaded back at " + at / 1000 + " s, paused");
         ensure(); if (player == null) return;
-        MediaItem.Builder b = new MediaItem.Builder().setUri(Uri.parse(u)); if (lv) b.setLiveConfiguration(new MediaItem.LiveConfiguration.Builder().build());
+        MediaItem.Builder b = new MediaItem.Builder().setUri(Uri.parse(u)); if (lastMime != null) b.setMimeType(lastMime); if (lv) b.setLiveConfiguration(new MediaItem.LiveConfiguration.Builder().build());
         player.setVolume(volTarget / 100f); if (at > 0 && !lv) player.setMediaItem(b.build(), at); else player.setMediaItem(b.build());
         wantPlay = false; player.setPlayWhenReady(false); player.prepare(); cues(java.util.Collections.emptyList()); }); }
     static void onPause() { run(() -> { if (player != null && player.isPlaying()) { player.pause(); } }); }
