@@ -79,6 +79,8 @@ public class MainActivity extends SDLActivity {
         boolean hooks = (getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 || getResources().getBoolean(R.bool.dev_hooks);
         String env = hooks && getIntent() != null ? getIntent().getStringExtra("env") : null;
         if (env != null) for (String kv : env.split(";")) { int i = kv.indexOf('='); if (i > 0) try { android.system.Os.setenv(kv.substring(0, i).trim(), kv.substring(i + 1), true); } catch (Throwable e) { } }
+        /* a build installed beside the release (the .fix id) never offers the release: it would install as a second app, empty */
+        if (!getPackageName().equals("app.stremioorigin.tv")) try { android.system.Os.setenv("SB_NO_UPDATES", "1", true); } catch (Throwable e) { }
         /* test builds only (the same gate): a Java crash, or Android's own thread held 14 s, 20 s after the start, for the
            crash reports' Java path (SB_JAVA_CRASH_TEST / SB_JAVA_FREEZE_TEST; the message carries what the scrub takes out) */
         if (hooks) { android.os.Handler th = new android.os.Handler(android.os.Looper.getMainLooper());
