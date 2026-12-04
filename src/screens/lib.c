@@ -40,10 +40,11 @@
 static const char *F_LB[NF] = { "All", "Movies", "Series", "Collections", "In progress", "Watched", "Not watched" }; /* (what it holds first, then how far it is watched) */
 static const char *F_IC[NF] = { "lib_all", "lib_movie", "lib_series", "lib_coll", "lib_prog", "lib_seen", "lib_new" };
 #define F_COLL 3 /* the collections the Library's films are in, one poster each */
-static const char *S_KEY[4] = { "added", "watched", "az", "year" };
-static const char *S_LB[4] = { "Recently added", "Recently watched", "A\xe2\x80\x93Z", "Newest" };
+#define NS 5 /* the orders */
+static const char *S_KEY[NS] = { "added", "watched", "az", "year", "unwatched" };
+static const char *S_LB[NS] = { "Recently added", "Recently watched", "A\xe2\x80\x93Z", "Newest", "Unwatched first" };
 
-typedef struct { Item it; int year, cw, done; double added, seen; float pct, left; char poster[512]; char ckey[24]; int nIn, nAll, det; } LibIt; /* ckey: a collection's card (nIn: its films in the Library; det: its own pictures and words in) */ /* poster: the address the card draws */
+typedef struct { Item it; int year, cw, done, res; unsigned wh; double added, seen; float pct, left; char poster[512]; char ckey[24]; int nIn, nAll, det; } LibIt; /* ckey: a collection's card (nIn: its films in the Library; det: its own pictures and words in) */ /* poster: the address the card draws */
 /* the head's words: its facts (they can come a moment later than the title, then they crossfade in place); mp and
    lftW: the meta line and the time left, measured when the facts are made */
 typedef struct { int left; float pct; char meta[200], gen[200], bits[120], lft[80], desc[1024]; int measured; float lftW; MetaParts mp; } Facts;
@@ -70,9 +71,11 @@ static double iso_ms(const cJSON *v) {
     if (sscanf(v->valuestring, "%d-%d-%dT%d:%d:%d.%d", &tm.tm_year, &tm.tm_mon, &tm.tm_mday, &tm.tm_hour, &tm.tm_min, &tm.tm_sec, &ms) >= 6) { tm.tm_year -= 1900; tm.tm_mon -= 1; return (double)timegm(&tm) * 1000 + ms; } }
   return 0;
 }
+static int askNext, doneMoved; /* the next series to ask for its episodes; a series' answer moved (below, series_ask) */
 static void load(void) {
-  free(L.all); L.all = NULL; L.nall = L.nreal = L.capall = 0; L.collVer = 0; cJSON *lib = store_node("lib"); if (!cJSON_IsObject(lib)) return;
-  int cap = cJSON_GetArraySize(lib); if (!cap) return; L.capall = cap * 2; L.all = calloc((size_t)L.capall, sizeof *L.all); /* (room for a collection card per film at most) */
+  LibIt *old = L.all; int nold = L.nreal; /* (the series' last answers, kept below) */
+  L.all = NULL; L.nall = L.nreal = L.capall = 0; L.collVer = 0; cJSON *lib = store_node("lib"); if (!cJSON_IsObject(lib)) { free(old); return; }
+  int cap = cJSON_GetArraySize(lib); if (!cap) { free(old); return; } L.capall = cap * 2; L.all = calloc((size_t)L.capall, sizeof *L.all); /* (room for a collection card per film at most) */
   const cJSON *x; cJSON_ArrayForEach(x, lib) {
     if (js_bool(x, "removed", 0) || !js_str(x, "name", "")[0]) continue;
     LibIt *o = &L.all[L.nall++]; Item *it = &o->it; const cJSON *st = js_obj(x, "state");
@@ -85,9 +88,36 @@ static void load(void) {
     o->seen = iso_ms(cJSON_GetObjectItemCaseSensitive(st, "lastWatched"));
     CwInfo ci; o->cw = lib_cw_info(it, &ci); if (o->cw) { o->pct = ci.pct; o->left = ci.leftMin; it->progress = ci.pct; it->left = ci.leftMin; }
     o->done = lib_item_watched(it);
+    if (!strcmp(it->type, "series")) { /* a series not cached keeps its last answer; asked again only when its marks moved (series_ask) */
+      unsigned h = 2166136261u; for (const char *p = js_str(st, "watched", ""); *p; p++) h = (h ^ (unsigned char)*p) * 16777619u; o->wh = h ^ (unsigned)(long long)o->seen;
+      int cached = sb_meta_cached("series", it->id) != NULL; o->res = cached;
+      for (int k = 0; k < nold && !cached; k++) if (!strcmp(old[k].it.id, it->id)) { o->done = old[k].done; o->res = old[k].res && old[k].wh == o->wh; break; } } /* (a scan per series: a few hundred, at a load) */
     sb_poster_of(it, o->poster, sizeof o->poster);
   }
-  L.nreal = L.nall;
+  L.nreal = L.nall; askNext = 0; free(old);
+}
+/* a series is watched only against its episode list, and the shared cache keeps 40 shows: one not in it read as
+   unwatched (no tick, under Not watched). The Library asks for each series it has no answer for, in turn, and takes
+   the answer while the list is in hand. Four at a time, a slot held a second at least: a disk copy answers at once but
+   the addons are still asked behind it, and a first visit asks for every series (a few hundred: about a minute).
+   Ceiling: an episode marked on Trakt alone is seen at the next start, not at once */
+#define ASK_N 4
+static struct { char id[SB_ID]; double at; int got; } ask[ASK_N];
+static void on_series_meta(cJSON *m, void *ud) {
+  (void)ud; const char *id = js_str(m, "id", "");
+  for (int i = 0; i < ASK_N; i++) if (!strcmp(ask[i].id, id)) ask[i].got = 1;
+  for (int j = 0; j < L.nreal; j++) { LibIt *o = &L.all[j]; if (strcmp(o->it.id, id) || strcmp(o->it.type, "series")) continue;
+    o->res = 1; int d = lib_item_watched(&o->it); if (d != o->done) { o->done = d; doneMoved = 1; } }
+}
+static void series_ask(void) {
+  double now = app_now();
+  for (int i = 0; i < ASK_N; i++) {
+    if (ask[i].id[0] && now - ask[i].at < (ask[i].got ? 1 : 20)) continue; /* (no answer comes when every addon fails: the slot frees itself) */
+    while (askNext < L.nreal && (strcmp(L.all[askNext].it.type, "series") || L.all[askNext].res)) askNext++;
+    ask[i].id[0] = 0; if (askNext >= L.nreal) continue;
+    snprintf(ask[i].id, sizeof ask[i].id, "%s", L.all[askNext++].it.id); ask[i].at = now; ask[i].got = 0;
+    sb_meta("series", ask[i].id, on_series_meta, NULL); /* (a cached one answers at once) */
+  }
 }
 /* the collections the Library's films and shows are in: one card each, its titles kept in the Library counted. A card
    shows once its collection's details are in and it has two titles or more (never one that turns out to be none);
@@ -113,13 +143,14 @@ static int pass(const LibIt *o, int f) {
   switch (f) { case 0: return 1; case 1: return !strcmp(o->it.type, "movie"); case 2: return !strcmp(o->it.type, "series");
     case 4: return o->cw; case 5: return o->done; default: return !o->done && !o->cw; } /* (3: Collections, above) */
 }
-static int sort_key(void) { const char *s = store_get("libSort", "added"); for (int i = 0; i < 4; i++) if (!strcmp(s, S_KEY[i])) return i; return 0; }
+static int sort_key(void) { const char *s = store_get("libSort", "unwatched"); for (int i = 0; i < NS; i++) if (!strcmp(s, S_KEY[i])) return i; return 0; }
 static int g_sk;
 static int cmp(const void *a, const void *b) {
   const LibIt *x = &L.all[*(const int *)a], *y = &L.all[*(const int *)b]; double d;
   if (g_sk == 2) return strcasecmp(x->it.name, y->it.name);
   if (g_sk == 3 && y->year != x->year) return y->year - x->year;
   if (g_sk == 1 && (d = y->seen - x->seen) != 0) return d > 0 ? 1 : -1;
+  if (g_sk == 4 && x->done != y->done) return x->done - y->done; /* (the unwatched first, each part newest added first) */
   d = y->added - x->added; return d > 0 ? 1 : d < 0 ? -1 : 0;
 }
 static void head_want(void);
@@ -137,7 +168,7 @@ static const LibIt *at(int i) { return i >= 0 && i < L.n ? &L.all[L.items[i]] : 
 static void rail_labels(void) {
   for (int i = 0; i < NB; i++) {
     if (i < NF) { snprintf(L.lbl[i], sizeof L.lbl[i], "%s", T(F_LB[i])); L.lw[i] = text_width(L.lbl[i], 26, 600, 0) + 12 + text_width(L.cnt[i], 26, 600, 0) + 26; }
-    else { snprintf(L.lbl[i], sizeof L.lbl[i], "%s", T(S_LB[sort_key()])); L.lw[i] = text_width(L.lbl[i], 26, 600, 0) + 16 + 3 * 13 + 22 + 26; } } /* (and its four dots, the current one a short pill) */
+    else { snprintf(L.lbl[i], sizeof L.lbl[i], "%s", T(S_LB[sort_key()])); L.lw[i] = text_width(L.lbl[i], 26, 600, 0) + 16 + (NS - 1) * 13 + 22 + 26; } } /* (and its dots, the current one a short pill) */
 }
 static int is_open(int i) { int fi = L.zone == 0 ? L.ri : -1; return i == fi || i == L.tab || i == NB - 1; }
 static float btn_w(int i) { return is_open(i) ? 76 + L.lw[i] : 76; }
@@ -260,7 +291,7 @@ static int key(int k) {
     if (L.ri != r0) sound_play(SND_FILTER); /* the filters' own tap */
     if ((k == K_RIGHT || k == K_LEFT) && L.ri < NF && L.ri != L.tab) { L.tab = L.ri; L.idx = 0; render(); } /* a filter applies as the focus lands on it */
     else if (k == K_UP) { topnav_focus(); rail_paint(0); return 1; }
-    else if (k == K_OK && L.ri == NB - 1) { int si = (sort_key() + 1) % 4; store_set("libSort", S_KEY[si]); sound_play(SND_FILTER); L.idx = 0; timer_start(&L.press, 0.25f); render(); paint(); return 1; } /* OK on the sort: the next order */
+    else if (k == K_OK && L.ri == NB - 1) { int si = (sort_key() + 1) % NS; store_set("libSort", S_KEY[si]); sound_play(SND_FILTER); L.idx = 0; timer_start(&L.press, 0.25f); render(); paint(); return 1; } /* OK on the sort: the next order */
     else if (k == K_DOWN || (k == K_OK && L.ri < NF)) { L.ri = L.tab; if (L.n) L.zone = 1; else nudge_start(&L.nudge, k); } /* down (or OK) into the titles */
     else if (k == K_BACK) return 0;
     paint(); return 1; }
@@ -282,6 +313,9 @@ static void tick(float dt) {
     if (L.tab == F_COLL && grew) { char fid[SB_ID] = ""; const LibIt *f = at(L.idx); if (f) snprintf(fid, sizeof fid, "%s", f->it.id); int had = L.n; render(); if (had) L.gridIn.on = 0; /* (the cards there stay put: only the new one comes) */
       for (int i = 0; fid[0] && i < L.n; i++) if (!strcmp(at(i)->it.id, fid)) { L.idx = i; break; } paint(); }
     else if (grew) { int c = 0; for (int j = 0; j < L.nall; j++) if (pass(&L.all[j], F_COLL)) c++; L.counts[F_COLL] = c; snprintf(L.cnt[F_COLL], sizeof L.cnt[F_COLL], "%d", c); rail_paint(0); } }
+  if (L.built) { static double movedAt; series_ask(); /* a series found watched (or not): the counts and the grid again, the focus kept, twice a second at most */
+    if (doneMoved && app_now() - movedAt > 0.5) { doneMoved = 0; movedAt = app_now(); char fid[SB_ID] = ""; const LibIt *f = at(L.idx); if (f) snprintf(fid, sizeof fid, "%s", f->it.id); int had = L.n; render(); if (had) L.gridIn.on = 0;
+      for (int i = 0; fid[0] && i < L.n; i++) if (!strcmp(at(i)->it.id, fid)) { L.idx = i; break; } rail_paint(0); paint(); } }
   for (int i = 0; i < NB; i++) { tween_tick(&L.bx[i], dt); tween_tick(&L.la[i], dt); tween_tick(&L.bw[i], dt); }
   pill_tick(&L.pc, dt); pill_tick(&L.ps, dt); pill_tick(&L.pf, dt); timer_tick(&L.press, dt); nudge_tick(&L.nudge, dt);
   tween_tick(&L.gridY, dt); tween_tick(&L.sortDot, dt); tween_tick(&L.fsc, dt); tween_tick(&L.osc, dt); tween_tick(&L.ringA, dt); timer_tick(&L.ringPop, dt); timer_tick(&L.gridIn, dt); timer_tick(&L.headIn, dt); timer_tick(&L.factsIn, dt);
@@ -354,7 +388,7 @@ static void draw(void) {
       else { /* the sort's orders as dots, the current one lit; a press moves the light to the next */
         float d0 = rtl ? tx - tw - 16 - 5 : tx + tw + 16 + 5, cy = RAIL_Y + 38 + byn, dir = rtl ? -1 : 1; tween_to(&L.sortDot, (float)sort_key(), GLIDE_DUR, GLIDE_EASE);
         /* the current order a short pill, the others dots; the pill flows from one into the next as it changes */
-        float xx = d0 - 3.5f * dir; for (int d = 0; d < 4; d++) { float k = 1 - fabsf(d - L.sortDot.v); k = k < 0 ? 0 : k; float w = 7 + 15 * k;
+        float xx = d0 - 3.5f * dir; for (int d = 0; d < NS; d++) { float k = 1 - fabsf(d - L.sortDot.v); k = k < 0 ? 0 : k; float w = 7 + 15 * k;
           gfx_rrect(rtl ? xx - w : xx, cy - 3.5f, w, 7, 3.5f, col_mix(col_alpha(fg, 0.32f), fg, k)); xx += dir * (w + 6); } }
       gfx_clip_pop(); gfx_opacity_pop(); } }
   #undef RX
