@@ -71,10 +71,10 @@ static double iso_ms(const cJSON *v) {
     if (sscanf(v->valuestring, "%d-%d-%dT%d:%d:%d.%d", &tm.tm_year, &tm.tm_mon, &tm.tm_mday, &tm.tm_hour, &tm.tm_min, &tm.tm_sec, &ms) >= 6) { tm.tm_year -= 1900; tm.tm_mon -= 1; return (double)timegm(&tm) * 1000 + ms; } }
   return 0;
 }
-static int askNext, doneMoved; /* the next series to ask for its episodes; a series' answer moved (below, series_ask) */
+static int askNext, doneMoved, doneDirty; /* the next series to ask for its episodes; a series' answer moved (below, series_ask); the kept list is behind (done_keep) */
 static void load(void) {
   LibIt *old = L.all; int nold = L.nreal; /* (the series' last answers, kept below) */
-  L.all = NULL; L.nall = L.nreal = L.capall = 0; L.collVer = 0; cJSON *lib = store_node("lib"); if (!cJSON_IsObject(lib)) { free(old); return; }
+  L.all = NULL; L.nall = L.nreal = L.capall = 0; L.collVer = 0; cJSON *lib = store_node("lib"), *kept = store_node("libDone"); if (!cJSON_IsObject(lib)) { free(old); return; }
   int cap = cJSON_GetArraySize(lib); if (!cap) { free(old); return; } L.capall = cap * 2; L.all = calloc((size_t)L.capall, sizeof *L.all); /* (room for a collection card per film at most) */
   const cJSON *x; cJSON_ArrayForEach(x, lib) {
     if (js_bool(x, "removed", 0) || !js_str(x, "name", "")[0]) continue;
@@ -91,7 +91,9 @@ static void load(void) {
     if (!strcmp(it->type, "series")) { /* a series not cached keeps its last answer; asked again only when its marks moved (series_ask) */
       unsigned h = 2166136261u; for (const char *p = js_str(st, "watched", ""); *p; p++) h = (h ^ (unsigned char)*p) * 16777619u; o->wh = h ^ (unsigned)(long long)o->seen;
       int cached = sb_meta_cached("series", it->id) != NULL; o->res = cached;
-      for (int k = 0; k < nold && !cached; k++) if (!strcmp(old[k].it.id, it->id)) { o->done = old[k].done; o->res = old[k].res && old[k].wh == o->wh; break; } } /* (a scan per series: a few hundred, at a load) */
+      int k = 0; for (; k < nold && !cached; k++) if (!strcmp(old[k].it.id, it->id)) { o->done = old[k].done; o->res = old[k].res && old[k].wh == o->wh; break; } /* (a scan per series: a few hundred, at a load) */
+      if (!cached && k >= nold && cJSON_GetObjectItemCaseSensitive(kept, it->id)) o->done = 1; /* the first load: the answer the last run kept, so the counts are right at once (still asked again) */
+      if (o->done != (cJSON_GetObjectItemCaseSensitive(kept, it->id) != NULL)) doneDirty = 1; } /* (a cached series answers here, never in on_series_meta: kept too) */
     sb_poster_of(it, o->poster, sizeof o->poster);
   }
   L.nreal = L.nall; askNext = 0; free(old);
@@ -107,7 +109,13 @@ static void on_series_meta(cJSON *m, void *ud) {
   (void)ud; const char *id = js_str(m, "id", "");
   for (int i = 0; i < ASK_N; i++) if (!strcmp(ask[i].id, id)) ask[i].got = 1;
   for (int j = 0; j < L.nreal; j++) { LibIt *o = &L.all[j]; if (strcmp(o->it.id, id) || strcmp(o->it.type, "series")) continue;
-    o->res = 1; int d = lib_item_watched(&o->it); if (d != o->done) { o->done = d; doneMoved = 1; } }
+    o->res = 1; int d = lib_item_watched(&o->it); if (d != o->done) { o->done = d; doneMoved = doneDirty = 1; } }
+}
+/* the series found fully watched, kept per person ("libDone", never synced) for the next start; written a few seconds
+   after the answers stop moving, not per answer */
+static void done_keep(void) {
+  cJSON *o = cJSON_CreateObject(); for (int j = 0; j < L.nreal; j++) if (L.all[j].done && !strcmp(L.all[j].it.type, "series")) cJSON_AddTrueToObject(o, L.all[j].it.id);
+  store_set_node("libDone", o);
 }
 static void series_ask(void) {
   double now = app_now();
@@ -313,7 +321,7 @@ static void tick(float dt) {
     if (L.tab == F_COLL && grew) { char fid[SB_ID] = ""; const LibIt *f = at(L.idx); if (f) snprintf(fid, sizeof fid, "%s", f->it.id); int had = L.n; render(); if (had) L.gridIn.on = 0; /* (the cards there stay put: only the new one comes) */
       for (int i = 0; fid[0] && i < L.n; i++) if (!strcmp(at(i)->it.id, fid)) { L.idx = i; break; } paint(); }
     else if (grew) { int c = 0; for (int j = 0; j < L.nall; j++) if (pass(&L.all[j], F_COLL)) c++; L.counts[F_COLL] = c; snprintf(L.cnt[F_COLL], sizeof L.cnt[F_COLL], "%d", c); rail_paint(0); } }
-  if (L.built) { static double movedAt; series_ask(); /* a series found watched (or not): the counts and the grid again, the focus kept, twice a second at most */
+  if (L.built) { static double movedAt, keptAt; series_ask(); if (doneDirty && app_now() - keptAt > 5) { doneDirty = 0; keptAt = app_now(); done_keep(); } /* a series found watched (or not): the counts and the grid again, the focus kept, twice a second at most */
     if (doneMoved && app_now() - movedAt > 0.5) { doneMoved = 0; movedAt = app_now(); char fid[SB_ID] = ""; const LibIt *f = at(L.idx); if (f) snprintf(fid, sizeof fid, "%s", f->it.id); int had = L.n; render(); if (had) L.gridIn.on = 0;
       for (int i = 0; fid[0] && i < L.n; i++) if (!strcmp(at(i)->it.id, fid)) { L.idx = i; break; } rail_paint(0); paint(); } }
   for (int i = 0; i < NB; i++) { tween_tick(&L.bx[i], dt); tween_tick(&L.la[i], dt); tween_tick(&L.bw[i], dt); }
