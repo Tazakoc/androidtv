@@ -861,12 +861,12 @@ static void sync_by_ref(const char *why) {
   fprintf(stderr, "[sync] %s: another subtitle made for this file as the reference (%d listed, hash %s)\n", why, n, q.hash[0] ? q.hash : canHash ? "to work out" : "unknown");
   if (!n && !canHash) { free(rs); sync_end(T("Nothing to sync against")); return; }
   Cue *xs = sync_xs(); if (!xs) { free(rs); sync_end(T("Couldn’t sync")); return; }
-  SY.job = subsync_start_ref(xs, P.ncues, SY.center, &q, P.curSub + 4, P.pick.list ? P.pick.lang : "", rs, n); free(xs); free(rs); /* (it keeps its own copies) */
+  SY.job = subsync_start_ref(xs, P.ncues, SY.center, &q, P.curSub + 4, P.pick.list ? P.pick.lang : "", rs, n, SY.quiet); free(xs); free(rs); /* (it keeps its own copies; the app's own check: strict) */
   if (!SY.job) { sync_end(T("Couldn’t sync")); return; }
   SY.phase = 2; SY.stage = 1; if (!SY.quiet) snprintf(SY.st, sizeof SY.st, "%s", sync_wait_txt(1)); refresh_tray(4);
 }
-static void sync_auto_arm(void) { if (!P.nEmb && !P.isTrailer) { SY.autoWant = 1; SY.autoTok = SL.tok; SY.autoAt = now_(); } } /* (a file with subtitles of its own has them chosen instead) */
-/* the subtitle the app chose by itself at the start, for a file with no subtitles of its own: checked once its lines are
+static void sync_auto_arm(void) { if (!P.isTrailer) { SY.autoWant = 1; SY.autoTok = SL.tok; SY.autoAt = now_(); } } /* (also where the file's own are in another language: they are the best reference) */
+/* the subtitle the app chose by itself at the start (none of the file's own in the language wanted): checked once its lines are
    in and the lists have answered (or 15 s on), quietly; lined up only when clearly out (half a second or more, or the
    wrong speed) and the viewer has set no delay, then said in a toast */
 static void sync_auto_tick(void) {
@@ -913,7 +913,7 @@ static void sync_tick(void) {
   /* its own tracks are the best reference by far: while they are being read keep waiting, up to 45 s */
   double limit = listed && st == MKV_HARVESTING ? 45 : 12;
   if (now_() - SY.t0 > limit) { fprintf(stderr, "[subsync] reference: %d lines near %.0f s after %.0f s\n", bestN, SY.center, now_() - SY.t0);
-    if (ntext) sync_end(T("Still reading the film’s subtitles: try again in a minute")); else sync_by_ref("the file's tracks were not read in time"); }
+    if (ntext && !SY.quiet) sync_end(T("Still reading the film’s subtitles: try again in a minute")); else sync_by_ref("the file's tracks were not read in time"); } /* (the app's own check: no one to try again, so another subtitle) */
 }
 
 /* ---- audio ---- */

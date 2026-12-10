@@ -18,9 +18,9 @@
 static const double SCALES[7] = { 1, 25 / 23.976, 23.976 / 25, 24 / 23.976, 23.976 / 24, 25.0 / 24, 24.0 / 25 };
 
 typedef struct { double s, e; uint32_t *w; int nw, n; } WLine; /* w: its distinct words (hashed, sorted); n: all of them */
-typedef struct { SyncRef r; float score; } RefCand;
+typedef struct { SyncRef r; float score; int tied; } RefCand; /* tied: made for this file (hash, stream, file name) */
 struct SubSync {
-  pthread_mutex_t mu; int refs; volatile int cancel, stage; int done; SyncResult res;
+  pthread_mutex_t mu; int refs; volatile int cancel, stage; int done, strict; SyncResult res;
   double center, behind, ahead, range; WLine *x, *r; int nx, nr, total; /* bounded copies: times and hashed words */
   SubQuery q; char cur[SB_SUB_URL], curLang[24]; RefCand *c; int nc, ccap; /* another subtitle as the reference: what to look for */
 };
@@ -289,7 +289,7 @@ static int rel_kind(const char *name) {
    one. Cinema recordings and single discs of a split film never, unless the stream is one */
 static void rank(SubSync *j) {
   int vk = rel_kind(j->q.filename); char vw[48][24]; int nv = name_words(j->q.filename, vw, 48), vcd = has_cd(vw, nv);
-  for (int i = 0; i < j->nc; i++) { RefCand *c = &j->c[i]; float ns = name_score(j->q.filename, c->r.rel); int rk = rel_kind(c->r.rel);
+  for (int i = 0; i < j->nc; i++) { RefCand *c = &j->c[i]; float ns = name_score(j->q.filename, c->r.rel); int rk = rel_kind(c->r.rel); c->tied = c->r.hm || c->r.own || ns >= .5f;
     char w[48][24]; int nw = name_words(c->r.rel, w, 48);
     if ((rk == 4 && vk != 4) || (has_cd(w, nw) && !vcd)) { c->score = -1; continue; }
     int sib = 0; for (int k = 0; k < j->nc; k++) if (k != i && c->r.rel[0] && name_score(c->r.rel, j->c[k].r.rel) >= .8f) sib++;
@@ -362,7 +362,7 @@ static void *ref_main(void *arg) {
     else { fprintf(stderr, "[sync] nothing clear against reference %d\n", tried); continue; }
     if (na < REF_TRIES) ans[na++] = a;
     fprintf(stderr, "[sync] reference %d says %+.2f s x%.4f (score %.2f, margin %.2f)%s\n", tried, a.d, a.f, a.r, a.m, a.ok ? "" : ", not clear alone");
-    if (a.ok && a.r >= .55 && a.m >= .15) { r.st = SYNC_OK; r.f = a.f; r.d = a.d; r.score = (float)a.r; done = 1; fprintf(stderr, "[sync] clear answer from reference %d\n", tried); break; }
+    if (a.ok && a.r >= .55 && a.m >= .15 && (!j->strict || c->tied)) { r.st = SYNC_OK; r.f = a.f; r.d = a.d; r.score = (float)a.r; done = 1; fprintf(stderr, "[sync] clear answer from reference %d\n", tried); break; }
     for (int q2 = 0; q2 < na - 1 && !done; q2++) if (agree(j, &ans[q2], &a)) { const RefAns *w = ans[q2].r >= a.r ? &ans[q2] : &a;
       /* two answers that are each unsure, from one release in two languages (same name, translated from the same timing), are
          one opinion, not two: they agree with each other whatever their offset from this file is (seen: +45 s on a film that needed none).
@@ -373,16 +373,17 @@ static void *ref_main(void *arg) {
   if (!done && !j->cancel) { int best = -1, clash = 0; /* the clear answers left: taken when they do not contradict each other */
     for (int i = 0; i < na; i++) if (ans[i].ok && (best < 0 || ans[i].r > ans[best].r)) best = i;
     for (int i = 0; i < na && best >= 0; i++) if (ans[i].ok && i != best && !agree(j, &ans[i], &ans[best])) clash = 1;
-    if (best >= 0 && !clash) { r.st = SYNC_OK; r.f = ans[best].f; r.d = ans[best].d; r.score = (float)ans[best].r; fprintf(stderr, "[sync] one clear answer, none against it: %+.2f s x%.4f\n", r.d, r.f); }
+    if (best >= 0 && !clash && j->strict && !j->c[ans[best].ci].tied) fprintf(stderr, "[sync] one clear answer, but from a subtitle not made for this file and none agreeing: left as it is\n");
+    else if (best >= 0 && !clash) { r.st = SYNC_OK; r.f = ans[best].f; r.d = ans[best].d; r.score = (float)ans[best].r; fprintf(stderr, "[sync] one clear answer, none against it: %+.2f s x%.4f\n", r.d, r.f); }
     else if (clash) fprintf(stderr, "[sync] the references disagree\n"); }
   if (r.st == SYNC_OK) fprintf(stderr, "[sync] lined up: %+.2f s%s\n", r.d, fabs(r.f - 1) > 0.001 ? ", speed fixed" : "");
   else { r.st = na ? SYNC_UNSURE : fails && fails == tried ? SYNC_NOSUB : tried ? SYNC_UNSURE : SYNC_NOREF;
     if (!j->cancel) fprintf(stderr, "[sync] %s\n", r.st == SYNC_UNSURE ? "no reference gave a clear answer" : r.st == SYNC_NOSUB ? "the references could not be read" : "no other subtitle made for this file"); }
   finish(j, r); return NULL;
 }
-SubSync *subsync_start_ref(const Cue *X, int nx, double center, const SubQuery *q, const char *curUrl, const char *curLang, const SyncRef *refs, int nrefs) {
+SubSync *subsync_start_ref(const Cue *X, int nx, double center, const SubQuery *q, const char *curUrl, const char *curLang, const SyncRef *refs, int nrefs, int strict) {
   SubSync *j = job_new(center, REF_BEHIND, REF_AHEAD, nx, R_MAX); if (!j) return NULL;
-  j->range = REF_RANGE; load_x(j, X, nx); j->q = *q; snprintf(j->cur, sizeof j->cur, "%s", curUrl ? curUrl : ""); subs_lang_canon(curLang ? curLang : "", j->curLang, sizeof j->curLang);
+  j->range = REF_RANGE; j->strict = strict; load_x(j, X, nx); j->q = *q; snprintf(j->cur, sizeof j->cur, "%s", curUrl ? curUrl : ""); subs_lang_canon(curLang ? curLang : "", j->curLang, sizeof j->curLang);
   if (!j->q.filename[0]) { /* the file's name from its address (debrid links end with it) */
     const char *u = q->url, *e = u + strcspn(u, "?#"), *b = e; while (b > u && b[-1] != '/') b--; size_t o = 0;
     for (const char *p = b; p < e && o + 1 < sizeof j->q.filename; p++) { if (*p == '%' && p + 2 < e) { unsigned v; if (sscanf(p + 1, "%2x", &v) == 1) { j->q.filename[o++] = (char)v; p += 2; continue; } } j->q.filename[o++] = *p == '+' ? ' ' : *p; }
