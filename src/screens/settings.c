@@ -103,7 +103,7 @@ static int lookList, openLookList; /* Appearance as the plain list (else two row
 #define NCAT 12
 #define MAXROWS 48
 static Setting profS[PROF_MAX + 2]; /* Profiles: each one (its editor), Add, Ask at start (screens/whos.c) */
-static Setting lookAcc, lookB[4], playBase[17], playS[13], audS[6], lookS[10], langS[44], langOpt, keyS[4], traktS[6], addonS[40], acctS[1], supS[10];
+static Setting lookAcc, lookB[4], playBase[17], playS[13], audS[8], audB[8], lookS[10], langS[44], langOpt, keyS[4], traktS[6], addonS[40], acctS[1], supS[10];
 static Cat cats[NCAT]; static int ncat;
 static int cat_of(const Setting *opts) { for (int i = 0; i < ncat; i++) if (cats[i].opts == opts) return i; return -1; } /* a page by its rows (its place moves as pages come and go) */ /* (Keys leaves when this build carries every key) */
 
@@ -191,6 +191,7 @@ static int trakt_opts(void) {
   return n;
 }
 static void play_layout(void);
+static void close_pick(void);
 static void trakt_relayout(void) { play_layout(); S.dirty = 1; }
 static void trakt_go(void); /* (Trakt's card: further down) */
 static int iUsb = 5; /* the USB row's place in Playback */
@@ -262,7 +263,11 @@ static void play_layout(void) {
     for (int i = 0; i < ncat; i++) if (cats[i].opts == lookS) cats[i].prev = "look"; set_count(lookS, n); }
   set_count(traktS, trakt_opts());
   set_count(supS, about_opts());
-  set_count(audS, strcmp(store_get("uiSound", "true"), "false") ? 6 : 5); /* the sound level: its last row, only while the sounds are on */
+  { char was[160] = ""; if (S.zone == 2 && cats[S.cat].opts == audS) snprintf(was, sizeof was, "%s", audS[S.idx].k); /* (a row opened while they move: closed if it isn't that row any more) */
+    int n = 0; for (int i = 0; i < 4; i++) audS[n++] = audB[i]; /* how often Auto-sync looks again, under it, and the sound level, under the sounds: each only while it is on */
+    if (strcmp(store_get("subsAutoSync", "true"), "false")) audS[n++] = audB[7];
+    audS[n++] = audB[4]; audS[n++] = audB[5]; if (strcmp(store_get("uiSound", "true"), "false")) audS[n++] = audB[6];
+    set_count(audS, n); if (was[0] && strcmp(audS[S.idx].k, was)) close_pick(); }
 }
 static void usb_row(void) {
   Setting *s = &playBase[5]; UsbDrive d; usbSeen = usb_serial();
@@ -291,20 +296,23 @@ static void build(void) {
   set_s(&playBase[6], "bgTrailerVol", "Volume", "The sound comes up softly to this level", SVOL, 10, look_def("bgTrailerVol")); playBase[6].sub = 1; /* (shown right under the trailers while they are on: play_layout; drawn as theirs, set in) */
   usb_row();
   /* the subtitle languages, beside the audio one (how subtitles look: Player Studio) */
-  set_s(&audS[1], "subsLang", "Default subtitles", "Chosen by itself when a film starts", LANG_OPTS, NLANGOPTS, "eng");
+  set_s(&audB[1], "subsLang", "Default subtitles", "Chosen by itself when a film starts", LANG_OPTS, NLANGOPTS, "eng");
   { static const Opt SM[] = { { "all", "All subtitles" }, { "forced", "Forced only" } }; /* (PR #50: forced tracks are the lines in another language and the signs) */
-    set_s(&audS[2], "subsMode", "Subtitle preference", "Forced only: just the lines in another language and the signs, from a forced track", SM, 2, "all"); }
+    set_s(&audB[2], "subsMode", "Subtitle preference", "Forced only: just the lines in another language and the signs, from a forced track", SM, 2, "all"); }
+  set_s(&audB[3], "subsAutoSync", "Auto-sync", "Checks downloaded subtitles as they load and as you watch, and lines them up by itself", OO, 2, "true"); /* (the player reads it: sync_auto_arm) */
+  { static const Opt EVERY[] = { { "1", "1 min" }, { "2", "2 min" }, { "5", "5 min" }, { "10", "10 min" } };
+    set_s(&audB[7], "subsAutoSyncEvery", "Check again every", "As you watch. A shorter wait catches a break in the timing sooner", EVERY, 4, "10"); audB[7].sub = 1; } /* (the player reads it: sync_every) */
   /* a subtitle height kept as one of the old six steps carries over to the % the player and its studio use */
   if (!store_get("subsPosPct", "")[0]) { static const int OLD[6] = { 3, 8, 13, 18, 23, 28 }; int i = atoi(store_get("subsPosition", "1")); char b[8]; snprintf(b, sizeof b, "%d", OLD[i < 0 || i > 5 ? 1 : i]); store_set("subsPosPct", b); }
   /* the audio language: Original (the film's own track, as it starts) first and by default, then a language, picked by
      itself when a film has it (one row: the old "Auto audio track" switch is folded in: off was Original) */
   { static Opt AUDO[NLANGOPTS]; AUDO[0].v = "orig"; AUDO[0].lb = "Original"; for (int i = 1; i < NLANGOPTS; i++) AUDO[i] = LANG_OPTS[i];
     if (!store_get("audOrigDone", NULL)) { if (strcmp(store_get("enableDefaultAudioTrack", "false"), "true")) store_set("defaultAudioTrack", "orig"); store_set("audOrigDone", "1"); } /* (once: the switch off was the original track) */
-    set_s(&audS[0], "defaultAudioTrack", "Default audio language", "", AUDO, NLANGOPTS, "orig"); }
-  set_s(&audS[3], "dtsMode", "DTS sound", "Auto finds out what this TV plays. Convert if you are not sure. Off leaves it to the TV", DTSM, 3, "auto");
-  set_s(&audS[4], "uiSound", "Interface sounds", "A soft click as you move between titles", OO, 2, "true");
+    set_s(&audB[0], "defaultAudioTrack", "Default audio language", "", AUDO, NLANGOPTS, "orig"); }
+  set_s(&audB[4], "dtsMode", "DTS sound", "Auto finds out what this TV plays. Convert if you are not sure. Off leaves it to the TV", DTSM, 3, "auto");
+  set_s(&audB[5], "uiSound", "Interface sounds", "A soft click as you move between titles", OO, 2, "true");
   { int v = atoi(store_get("uiSoundVol", "10")); if (v > 40) store_set("uiSoundVol", "40"); else if (v % 5 || v < 5) { char b[8]; snprintf(b, sizeof b, "%d", v < 5 ? 5 : (v + 2) / 5 * 5); store_set("uiSoundVol", b); } } /* (a level from before, or a phone's: the nearest one here, 40 at most) */
-  set_s(&audS[5], "uiSoundVol", "Interface sound level", "Of the TV\xe2\x80\x99s volume", UIVOL, 8, "10"); audS[5].sub = 1; /* (under the sounds, while they are on: play_layout) */
+  set_s(&audB[6], "uiSoundVol", "Interface sound level", "Of the TV\xe2\x80\x99s volume", UIVOL, 8, "10"); audB[6].sub = 1; /* (under the sounds, while they are on: play_layout) */
   set_s(&lookAcc, "accent", "Accent colour", "Dynamic: the colours of the title you open", ACCENT_OPTS, 20, look_def("accent")); /* first, right under its picture */
   set_s(&lookB[1], "clockFormat", "Clock", "24-hour or 12-hour time, everywhere the app shows it", CLOCKO, 2, look_def("clockFormat"));
   set_s(&lookB[2], "spoilers", "Spoilers", "", SPOILO, 3, look_def("spoilers")); /* the episodes not watched yet: their stills blurred, and their descriptions too if asked */
@@ -324,7 +332,7 @@ static void build(void) {
     { "General", "Playback", "set_play", "Best stream, next episode, torrents", NULL, playS, 6, 0 }, /* (the counts: play_layout) */
     { "General", home_rows_only() ? "Arrange rows" : "Home Studio", "pf_edit", "", "hdemo", NULL, 0, 0, 2 }, /* (the tab itself opens it, on Home; its page, the studio playing) */
     { "General", "Player Studio", "ps_picture", "", "pdemo", NULL, 0, 0, 1 }, /* (the tab itself opens it; its page, the studio playing) */
-    { "General", "Audio and subtitles", "set_aud", "Audio and subtitle languages, DTS, interface sounds", NULL, audS, 6, 0 }, /* (how subtitles look: Player Studio) */
+    { "General", "Audio and subtitles", "set_aud", "Audio and subtitle languages, DTS, interface sounds", NULL, audS, 8, 0 }, /* (how subtitles look: Player Studio) */
     { "General", "Appearance", "set_look", "Accent colour, screensaver, clock, trailers", "look", lookS, 6, 0 }, /* (only where Home cannot be customised whole: Home Studio holds all of it) */
     { "Account and system", "Language", "set_lang", "The language of the app", NULL, langS, nl, 0 },
     { "Account and system", "Profiles", "wn_people", "", NULL, profS, prof_opts(), 0 },
@@ -391,7 +399,7 @@ int settings_apply_pref(const char *k, const char *v) {
   store_set(k, v); S.dirty = 1;
   if (!strcmp(k, "bingeWatch")) store_set("enableNextVideo", v);
   if (!strcmp(k, "p2pTcpOnly")) p2p_connections_changed();
-  if (!strcmp(k, "bgTrailer") || !strcmp(k, "seekPreviews") || !strcmp(k, "uiSound")) play_layout();
+  if (!strcmp(k, "bgTrailer") || !strcmp(k, "seekPreviews") || !strcmp(k, "uiSound") || !strcmp(k, "subsAutoSync")) play_layout();
   if (!strcmp(k, "playFromHome")) board_invalidate();
   if (!strcmp(k, "accent")) accent_apply();
   return 1;
@@ -416,7 +424,7 @@ static void set_val(Setting *o, const char *v, int dir) {
   store_set(o->k, v); S.dirty = 1;
   if (!strcmp(o->k, "defaultAudioTrack")) store_set("enableDefaultAudioTrack", strcmp(v, "orig") ? "true" : "false"); /* (a language: picked by itself; Original: the film's own. Kept for the phone's remote and older builds) */
   if (!strcmp(o->k, "playFromHome")) board_invalidate(); /* (Home's buttons come and go with it) */
-  if (!strcmp(o->k, "bgTrailer") || !strcmp(o->k, "seekPreviews") || !strcmp(o->k, "uiSound")) play_layout(); /* its volume row comes and goes with it, right under it */
+  if (!strcmp(o->k, "bgTrailer") || !strcmp(o->k, "seekPreviews") || !strcmp(o->k, "uiSound") || !strcmp(o->k, "subsAutoSync")) play_layout(); /* its volume row comes and goes with it, right under it */
   if (!strcmp(o->k, "traktRows") || !strcmp(o->k, "traktMarks") || !strcmp(o->k, "traktCw")) board_invalidate(); /* Trakt's rows come and go on Home */
   if (!strncmp(o->k, "adOn_", 5)) { extern void board_addons_changed(void); board_addons_changed(); int ac = cat_of(addonS); if (ac >= 0) cats[ac].n = addon_opts(); return; } /* an addon on/off here: rows, metadata and streams follow */
   if (!strcmp(o->k, "bingeWatch")) store_set("enableNextVideo", v);
@@ -545,7 +553,7 @@ static int key(int k) {
     if (k == K_UP) { if (S.pick > 0) S.pick--; else nudge_start(&S.nudge, k); }
     else if (k == K_DOWN) { if (S.pick < o->nopts - 1) S.pick++; else nudge_start(&S.nudge, k); }
     else if (k == K_RIGHT) nudge_start(&S.nudge, k);
-    else if (k == K_OK) { const char *v = o->opts[S.pick].v; close_pick(); set_val(o, v, 0); return 1; }
+    else if (k == K_OK) { if (S.pick < 0 || S.pick >= o->nopts) { close_pick(); return 1; } const char *v = o->opts[S.pick].v; close_pick(); set_val(o, v, 0); return 1; }
     else if (k == K_LEFT || k == K_BACK) { close_pick(); return 1; }
     return 1; }
   if (S.zone == 0) { int c = S.cat;

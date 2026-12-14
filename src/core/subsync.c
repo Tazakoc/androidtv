@@ -78,15 +78,19 @@ static void x_span(const SubSync *j, double *t0, double *t1) {
 }
 
 /* ---- the same words on both sides: every pair of matching lines votes for a shift, the densest 0.6 s of votes wins ---- */
-typedef struct { double xs, rs; } Pair;
-static int by_text(SubSync *j, double *d, double *f) {
-  double c = j->center; int nrn = 0; for (int i = 0; i < j->nr; i++) if (j->r[i].nw && j->r[i].e > c - j->behind && j->r[i].s < c + j->ahead) nrn++;
-  if (nrn < 8) return 0;
-  Pair *pr = malloc(PAIRS_MAX * sizeof *pr); if (!pr) return 0; int np = 0;
+typedef SplitPair Pair; /* (xs: the subtitle's line, rs: the reference's) */
+/* the pairs of lines with the same words, the reference's near the playhead (pr: PAIRS_MAX of them); -1: too few lines */
+static int pairs_of(SubSync *j, Pair *pr) {
+  double c = j->center; int nrn = 0, np = 0; for (int i = 0; i < j->nr; i++) if (j->r[i].nw && j->r[i].e > c - j->behind && j->r[i].s < c + j->ahead) nrn++;
+  if (nrn < 8) return -1;
   for (int i = 0; i < j->nr && np < PAIRS_MAX && !j->cancel; i++) { const WLine *r = &j->r[i]; if (!r->nw || r->e <= c - j->behind || r->s >= c + j->ahead || r->n < 3) continue; /* "Yes." / "No!" are everywhere */
     double lo = r->s / 1.05 - j->range - 10, hi = r->s / 0.95 + j->range + 10; int a = 0, z = j->nx; while (a < z) { int m = (a + z) / 2; if (j->x[m].s < lo) a = m + 1; else z = m; }
     for (int k = a; k < j->nx && j->x[k].s <= hi && np < PAIRS_MAX; k++) { const WLine *x = &j->x[k]; if (x->n < 2) continue;
       int in = inter_of(x, r); if (in >= 2 && (double)in / (r->nw + x->nw - in) >= 0.6) { pr[np].xs = x->s; pr[np].rs = r->s; np++; } } }
+  return np;
+}
+static int by_text(SubSync *j, double *d, double *f) {
+  Pair *pr = malloc(PAIRS_MAX * sizeof *pr); if (!pr) return 0; int np = pairs_of(j, pr);
   if (np < 4 || j->cancel) { free(pr); return 0; }
   double *ds = malloc(np * sizeof *ds); typedef struct { int n; double f, d; } Cl; Cl *cl = malloc(np * 7 * sizeof *cl); int ncl = 0;
   if (!ds || !cl) { free(ds); free(cl); free(pr); return 0; }
@@ -181,8 +185,23 @@ static int match(SubSync *j, SyncResult *r) {
    so when the whole is unsure the 20 minutes around the playhead decide (that is where it is watched). tm: the
    timing matcher's last answer (for the references' consensus) */
 #define REF_LOCAL 600.0
+/* a release with a stretch added or left out (ad break, recap, studio card): the parts and their shifts, from the same
+   words across the whole film (core/subsplit.c); only the same language, so far */
+static int by_breaks(SubSync *j, SyncResult *r) {
+  if (j->nr >= R_MAX || j->nx >= X_MAX) { fprintf(stderr, "[sync] breaks: a subtitle too long to read whole, not looked for\n"); return 0; } /* (a cut-off end could hide a break) */
+  Pair *pr = malloc(PAIRS_MAX * sizeof *pr); SplitSpan *xs = malloc((size_t)(j->nx ? j->nx : 1) * sizeof *xs); int ok = 0;
+  if (pr && xs) { int np = pairs_of(j, pr);
+    for (int i = 0; i < j->nx; i++) { xs[i].s = j->x[i].s; xs[i].e = j->x[i].e; }
+    if (np >= PAIRS_MAX) fprintf(stderr, "[sync] breaks: too many pairs to read the film whole, not looked for\n"); /* (cut off: the end could hide a break) */
+    else if (np >= 4 && !j->cancel && subsplit_find(pr, np, xs, j->nx, SCALES, 7, j->range, &r->map)) {
+      r->st = SYNC_OK; r->byWords = 1; r->score = 1; r->f = r->map.f; r->d = r->map.d[0]; ok = 1;
+      char ln[300]; int o = 0; for (int k = 0; k < r->map.n && o < (int)sizeof ln - 40; k++) o += snprintf(ln + o, sizeof ln - o, k ? " | from %.0f s %+.2f s" : "%+.2f s", k ? r->map.at[k] : r->map.d[k], r->map.d[k]);
+      fprintf(stderr, "[sync] breaks (whole file, x%.4f): %s\n", r->map.f, ln); } }
+  free(pr); free(xs); return ok;
+}
 static int match_ref(SubSync *j, SyncResult *r, TimingAns *tm) {
   memset(tm, 0, sizeof *tm);
+  if (by_breaks(j, r)) return 1;
   if (by_text(j, &r->d, &r->f)) { r->st = SYNC_OK; r->byWords = 1; r->score = 1; fprintf(stderr, "[sync] words (whole file) %+.2f s x%.4f\n", r->d, r->f); return 1; }
   if (j->cancel) return 0;
   if (by_timing(j, &r->d, &r->f, &r->score, tm)) { r->st = SYNC_OK; return 1; }
@@ -320,9 +339,10 @@ static int same_times(SubSync *j, const Cue *c, int n) {
   return cnt >= 10 && hit >= cnt * 0.9;
 }
 /* each reference's answer; several are asked for, and the job decides once one is clearly right or two agree */
-typedef struct { double f, d, r, m; int ok, local, ci; } RefAns;   /* ci: the candidate it came from */
+typedef struct { double f, d, r, m; int ok, local, ci; SplitMap map; } RefAns;   /* ci: the candidate it came from; map: its breaks (n >= 2), taken only when it is clear alone */
 #define REF_TRIES 6
 static int agree(const SubSync *j, const RefAns *a, const RefAns *b) {
+  if (a->map.n >= 2 || b->map.n >= 2) return 0; /* (breaks: one shift each cannot say they agree) */
   double t0, t1; x_span(j, &t0, &t1);
   if (a->local || b->local) { double l0 = j->center - REF_LOCAL, l1 = j->center + REF_LOCAL; if (l0 > t0) t0 = l0; if (l1 < t1) t1 = l1; } /* (an answer for the playhead's surroundings: compared there) */
   return !apart(a->f, a->d, b->f, b->d, t0, t1);
@@ -357,12 +377,12 @@ static void *ref_main(void *arg) {
     fprintf(stderr, "[sync] reference read: %d lines (%d kept)\n", n, j->nr);
     j->stage = 0; SyncResult one = { SYNC_UNSURE, 0, 1, 0, 0 }; TimingAns tm; int ok = match_ref(j, &one, &tm);
     RefAns a; memset(&a, 0, sizeof a); a.ci = i;
-    if (ok) { a.ok = 1; a.f = one.f; a.d = one.d; a.r = one.byWords ? 1 : tm.best.r; a.m = one.byWords ? 1 : tm.best.r - tm.second.r; a.local = !one.byWords && tm.best.r > 0 && tm.local; }
+    if (ok) { a.ok = 1; a.f = one.f; a.d = one.d; a.map = one.map; a.r = one.byWords ? 1 : tm.best.r; a.m = one.byWords ? 1 : tm.best.r - tm.second.r; a.local = !one.byWords && tm.best.r > 0 && tm.local; }
     else if (tm.best.r >= .35 && tm.z >= 5) { a.f = tm.best.f; a.d = round(tm.best.d * 100) / 100; a.r = tm.best.r; a.m = tm.best.r - tm.second.r; a.local = tm.local; } /* not clear alone: kept in case another agrees */
     else { fprintf(stderr, "[sync] nothing clear against reference %d\n", tried); continue; }
     if (na < REF_TRIES) ans[na++] = a;
     fprintf(stderr, "[sync] reference %d says %+.2f s x%.4f (score %.2f, margin %.2f)%s\n", tried, a.d, a.f, a.r, a.m, a.ok ? "" : ", not clear alone");
-    if (a.ok && a.r >= .55 && a.m >= .15 && (!j->strict || c->tied)) { r.st = SYNC_OK; r.f = a.f; r.d = a.d; r.score = (float)a.r; done = 1; fprintf(stderr, "[sync] clear answer from reference %d\n", tried); break; }
+    if (a.ok && a.r >= .55 && a.m >= .15 && (!j->strict || c->tied)) { r.st = SYNC_OK; r.f = a.f; r.d = a.d; r.map = a.map; r.score = (float)a.r; done = 1; fprintf(stderr, "[sync] clear answer from reference %d\n", tried); break; }
     for (int q2 = 0; q2 < na - 1 && !done; q2++) if (agree(j, &ans[q2], &a)) { const RefAns *w = ans[q2].r >= a.r ? &ans[q2] : &a;
       /* two answers that are each unsure, from one release in two languages (same name, translated from the same timing), are
          one opinion, not two: they agree with each other whatever their offset from this file is (seen: +45 s on a film that needed none).
@@ -374,7 +394,7 @@ static void *ref_main(void *arg) {
     for (int i = 0; i < na; i++) if (ans[i].ok && (best < 0 || ans[i].r > ans[best].r)) best = i;
     for (int i = 0; i < na && best >= 0; i++) if (ans[i].ok && i != best && !agree(j, &ans[i], &ans[best])) clash = 1;
     if (best >= 0 && !clash && j->strict && !j->c[ans[best].ci].tied) fprintf(stderr, "[sync] one clear answer, but from a subtitle not made for this file and none agreeing: left as it is\n");
-    else if (best >= 0 && !clash) { r.st = SYNC_OK; r.f = ans[best].f; r.d = ans[best].d; r.score = (float)ans[best].r; fprintf(stderr, "[sync] one clear answer, none against it: %+.2f s x%.4f\n", r.d, r.f); }
+    else if (best >= 0 && !clash) { r.st = SYNC_OK; r.f = ans[best].f; r.d = ans[best].d; r.map = ans[best].map; r.score = (float)ans[best].r; fprintf(stderr, "[sync] one clear answer, none against it: %+.2f s x%.4f\n", r.d, r.f); }
     else if (clash) fprintf(stderr, "[sync] the references disagree\n"); }
   if (r.st == SYNC_OK) fprintf(stderr, "[sync] lined up: %+.2f s%s\n", r.d, fabs(r.f - 1) > 0.001 ? ", speed fixed" : "");
   else { r.st = na ? SYNC_UNSURE : fails && fails == tried ? SYNC_NOSUB : tried ? SYNC_UNSURE : SYNC_NOREF;

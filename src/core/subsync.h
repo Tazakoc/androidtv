@@ -7,10 +7,11 @@
 #ifndef SB_SUBSYNC_H
 #define SB_SUBSYNC_H
 #include "core/subs.h"
+#include "core/subsplit.h"
 typedef struct SubSync SubSync;
 typedef struct { double s, e; const char *t; } SyncLine;
 enum { SYNC_RUNNING = 0, SYNC_OK = 1, SYNC_UNSURE = 2, SYNC_NOSUB = 3, SYNC_NOREF = 4 }; /* NOREF: no other subtitle made for this file */
-typedef struct { int st; double d, f; float score; int byWords; } SyncResult;
+typedef struct { int st; double d, f; float score; int byWords; SplitMap map; } SyncResult; /* map.n >= 2: breaks found (against another subtitle, read whole): each part its own shift, d the first's */
 #define SYNC_BEHIND_S 180.0   /* the reference is read around the playhead: this much before it... */
 #define SYNC_AHEAD_S 260.0    /* ...and this much after */
 /* X: the subtitle's own times (original, unshifted); R: the reference's lines near center (copied, any order) */
