@@ -15,6 +15,7 @@
 #include "core/json.h"
 #include "core/net.h"
 #include "core/store.h"
+#include "core/tmdb.h"
 #include "platform/plat.h"
 #include <pthread.h>
 #include <time.h>
@@ -164,7 +165,7 @@ static int other_audio(const char *l) {
 /* the languages a stream's text names (its audio, as addons write it: words, short tags, flags), against the user's
    audio and subtitle languages from the settings: a stream in the user's language first; one naming only others (a
    Russian dub for a French viewer) last, played only when nothing else can be; none named, the original: as it was */
-static char prefAudio[8], prefSubs[8];
+static char prefAudio[8], prefSubs[8]; static int origIdx = -1; /* audio Original: the title's own language (best_set_orig), -1 unknown */
 void best_set_langs(const char *audio, const char *subs) { snprintf(prefAudio, sizeof prefAudio, "%s", audio ? audio : ""); snprintf(prefSubs, sizeof prefSubs, "%s", subs ? subs : ""); }
 static const struct { const char *code, *w[9], *flag, *flag2; } LANG[] = {
   { "eng", { "english", "eng", NULL }, "\xf0\x9f\x87\xac\xf0\x9f\x87\xa7", "\xf0\x9f\x87\xba\xf0\x9f\x87\xb8" },
@@ -207,9 +208,12 @@ static LangSet langs_named(const char *raw, const char *l) { LangSet m = 0; for 
     if (!f && LANG[i].flag && strstr(raw, LANG[i].flag)) f = 1; if (!f && LANG[i].flag2 && strstr(raw, LANG[i].flag2)) f = 1;
     if (f) m |= 1ull << i; } return m; }
 static int lang_index(const char *code) { for (int i = 0; i < NLANG; i++) if (code && !strcmp(LANG[i].code, code)) return i; return -1; }
-static int lang_score(const char *raw, const char *l) { int ia = lang_index(prefAudio), is = lang_index(prefSubs), ie = lang_index("eng"); if (ia < 0) ia = ie; /* (no audio language set: English) */
+static int lang_score(const char *raw, const char *l, int *dub) { *dub = 0; int orig = !*prefAudio || !strcmp(prefAudio, "orig"), ie = lang_index("eng"), is = lang_index(prefSubs);
+  int ia = orig ? origIdx : lang_index(prefAudio); if (ia < 0) ia = ie; /* (Original with the title's language not known yet, or none set: English) */
   LangSet m = langs_named(raw, l); int multi = has_word(l, "multi") || has_word(l, "dual") || strstr(l, "multi audio") != NULL, sc = 0;
-  if (ia >= 0 && m) { if (m & (1ull << ia)) sc += 60; else if (ie >= 0 && (m & (1ull << ie))) sc += 0; else if (multi) sc -= 20; else sc -= 160; } /* the user's audio named: first; else English (as one with none named, the original); only others named: last */
+  /* Original with the language known: a "Multi" release naming only other languages (a Russian dub of a Korean show)
+     is a dub, last as one naming only others; for a language picked in the settings it may still carry it */
+  if (ia >= 0 && m) { if (m & (1ull << ia)) sc += 60; else if (ie >= 0 && (m & (1ull << ie))) sc += 0; else if (multi && !(orig && origIdx >= 0)) sc -= 20; else { sc -= 160; *dub = 1; } } /* the user's audio named: first; else English (as one with none named, the original); only others named: last */
   if (is >= 0 && is != ia) { const char *sw[] = { "vost", "vostfr", "subbed", "subs", "sub", NULL }; int subWord = 0; for (int k = 0; sw[k]; k++) if (has_word(l, sw[k])) subWord = 1; if (subWord && (m & (1ull << is))) sc += 12; }
   return sc; }
 static int rate(const Stream *s, const TvCaps *c, double mbps, double dur, BestRate *o, int *resOut) {
@@ -241,13 +245,13 @@ static int rate(const Stream *s, const TvCaps *c, double mbps, double dur, BestR
     int avc = has_word(l, "x264") || has_word(l, "h264") || strstr(l, "h 264") || has_word(l, "avc");
     if ((has_word(l, "hi10") || has_word(l, "hi10p") || (ten && avc)) && !hevc) return 0; /* 10-bit H.264 (Hi10P, common in anime): no TV's decoder takes it, the player only fails */
     if (hevc && ten && best_fmt_avoided(FMT_HEVC10)) return 0; } /* (HEVC 10-bit this TV refused twice) */
-  sc += lang_score(t, l); /* the user's languages (settings) */
+  int dub; sc += lang_score(t, l, &dub); /* the user's languages (settings) */
   double mb = size_mb(t), need = mb ? mb * 8 / (dur * 60) : by_res(rr, 22, 12, 8, 4, 2);
   if (mb) sc += fmin(18, need / by_res(rr, 20, 10, 6, 3, 1.5) * 8); /* more bitrate for the same picture: better */
   double line = mbps ? mbps : (p2p ? 40 : 100), cap = p2p ? fmin(line, sd > 0 ? 2 + sd * 0.8 : 4) : line; /* a swarm gives roughly 0.8 Mbps a seed (1.5 promised too much: an anime swarm far away, a few seeds, crawled) */
   sc += p2p ? (sd < 0 ? -80 : fmin(45, 7 * log(sd + 1) / M_LN2) - 35) : 40; /* seeds unknown: its health can't be told */
   if (!o) return 1;
-  o->s = s; o->sc = sc; o->need = need; o->cap = cap; o->mute = mute; o->nodec = nodec; if (resOut) *resOut = r;
+  o->s = s; o->sc = sc; o->need = need; o->cap = cap; o->mute = mute; o->nodec = nodec; o->dub = dub; if (resOut) *resOut = r;
   /* the summary: "4K  ·  DV HDR10  ·  EAC3 Atmos 5.1  ·  29.3 GB  ·  484 seeds" */
   char parts[5][48]; int np = 0;
   if (*rl) snprintf(parts[np++], 48, "%s", rl);
@@ -266,6 +270,8 @@ int best_rate(const Stream *s, const TvCaps *c, double mbps, double durMin, Best
 /* what a list shows of a stream (the player's sources): its facts, size and source, the release's name, and the one
    thing that matters most for this TV, if any (out: it won't play here at all). Read as the score reads it */
 static const char *const LANG2[] = { "EN", "FR", "ES", "DE", "IT", "PT", "RU", "UK", "PL", "TR", "AR", "NL", "HI", "JA", "KO", "ZH", "SV", "HE", "HU", "CS", "SK", "RO", "EL", "BG", "SR", "HR", "DA", "NO", "FI", "ID", "VI", "FA" };
+void best_set_orig(const char *iso1) { origIdx = -1; for (int i = 0; iso1 && iso1[0] && iso1[1] && !iso1[2] && i < NLANG; i++)
+    if ((iso1[0] & ~32) == LANG2[i][0] && (iso1[1] & ~32) == LANG2[i][1]) origIdx = i; } /* TMDB's "ko", "ja"...: one of the languages above, else unknown */
 static void rel_name(const Stream *s, char *out, size_t cap) { /* the release: the file's name, else the title's line most like one (dots, digits, no spaces) */
   if (s->filename[0]) { snprintf(out, cap, "%s", s->filename); return; }
   const char *best = NULL; int bl = 0, bs = -1; const char *p = s->title;
@@ -326,6 +332,10 @@ const Stream *best_pick(const Stream *const *list, int n, double durMin, const T
        converted here and plays (the user's rule: no hard rules where there is a fallback) */
     int ok = 0; for (int i = 0; i < m; i++) if (!rs[i].nodec) ok = 1;
     if (ok) { int w = 0; for (int i = 0; i < m; i++) if (!rs[i].nodec) { rs[w] = rs[i]; tk[w] = tk[i]; w++; } m = w; }
+    /* a dub naming only other languages (a Russian one of a Korean show) the same way: the resolution tiers below took
+       a 4K dub over the original at 1080p, whatever its language cost */
+    int ndub = 0; for (int i = 0; i < m; i++) if (!rs[i].dub) ndub = 1;
+    if (ndub) { int w = 0; for (int i = 0; i < m; i++) if (!rs[i].dub) { rs[w] = rs[i]; tk[w] = tk[i]; w++; } m = w; }
     /* then a direct (debrid) file: always taken over a torrent, whatever their scores (it starts at once, never waits on a swarm) */
     int direct = 0; for (int i = 0; i < m; i++) if (!rs[i].s->p2p) direct = 1;
     if (direct) { int w = 0; for (int i = 0; i < m; i++) if (!rs[i].s->p2p) { rs[w] = rs[i]; tk[w] = tk[i]; w++; } m = w; } }
@@ -347,6 +357,10 @@ int best_dts_mode(void) { return 0; } /* the scoring test: Auto, as the web app 
 #endif
 #ifndef SB_BEST_PURE
 int best_on(void) { return !strcmp(store_get("autoBest", "false"), "true"); }
+/* the user's audio and subtitle languages for picking among vid's streams; audio Original (as the player reads it)
+   takes the title's own language from TMDB, unknown until it has answered once */
+void best_langs_for(const char *vid) { const char *au = store_get("defaultAudioTrack", "orig"); int orig = !strcmp(au, "orig") || strcmp(store_get("enableDefaultAudioTrack", "false"), "true");
+  best_set_langs(orig ? "orig" : au, store_get("subsLang", "")); const char *ol = orig ? tmdb_orig_lang(vid) : ""; best_set_orig(ol ? ol : ""); }
 int best_dur(const cJSON *meta, const char *type) {
   const cJSON *rt = meta ? cJSON_GetObjectItemCaseSensitive(meta, "runtime") : NULL; char b[64] = "";
   if (cJSON_IsString(rt) && rt->valuestring) snprintf(b, sizeof b, "%s", rt->valuestring); else if (cJSON_IsNumber(rt)) snprintf(b, sizeof b, "%g", rt->valuedouble);
@@ -585,6 +599,7 @@ static void decide(int force) {
   double el = app_now() - F.t0;
   if (!F.done && !force && el < 10) return;
   const Stream **l = F.n ? malloc(F.n * sizeof *l) : NULL; int nl = 0; for (int i = 0; i < F.n; i++) if (!was_skipped(&F.all[i])) l[nl++] = &F.all[i]; /* never one that just failed */
+  best_langs_for(F.vid); /* (again: the title's language may have come in since) */
   BestRate r; const Stream *b = best_pick(l, nl, F.dur, NULL, -1, &r); free(l);
   if (!b) { if (!F.done && el < 30) return; F.fin = 1; BestDoneCb cb = F.cb; void *ud = F.ud; fprintf(stderr, "[best] nothing suits this TV (%d streams)\n", F.n); flow_end(); if (cb) cb(NULL, NULL, ud); return; }
   F.fin = 1; char info[2048]; best_stream_info(b, info, sizeof info); if (strlen(info) > 160) info[160] = 0; fprintf(stderr, "[best] %s | %s\n", r.sum, info);
@@ -604,7 +619,7 @@ static void on_done(int total, void *ud) { (void)total; if ((unsigned)(uintptr_t
 static void on_caps(const TvCaps *c, void *ud) { (void)c; if (!F.on || (unsigned)(uintptr_t)ud != F.tok) return; sb_streams_ex(F.type, F.vid, on_part, on_done, on_ans, ud); }
 unsigned best_choose(const char *type, const char *vid, int durMin, BestStatusCb status, BestDoneCb done, void *ud) {
   static unsigned tokN; flow_end(); memset(&F, 0, sizeof F);
-  { const char *au = store_get("defaultAudioTrack", ""), *su = store_get("subsLang", ""); best_set_langs(au, su); } /* the user's audio and subtitle languages, for this choice */
+  best_langs_for(vid);
   F.tok = ++tokN; F.on = 1; F.wait = -1; F.t0 = app_now(); F.dur = durMin > 0 ? durMin : 100; F.status = status; F.cb = done; F.ud = ud;
   snprintf(F.type, sizeof F.type, "%s", type); snprintf(F.vid, sizeof F.vid, "%s", vid);
   unsigned tok = F.tok; say();

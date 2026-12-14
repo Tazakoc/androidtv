@@ -45,7 +45,7 @@ void best_speed_cancel(void);          /* stops the downloads; cb is not called 
 int  best_on(void);                    /* the setting */
 
 /* ---- the score (pure: no state, unit-testable) ---- */
-typedef struct { const Stream *s; double sc, need, cap; int mute, nodec; char sum[192]; } BestRate;   /* mute: its text names only DTS / TrueHD and this TV can't decode it (converted: a soft preference); nodec: its picture won't decode here (AV1 without the decoder): left out while anything else can play */
+typedef struct { const Stream *s; double sc, need, cap; int mute, nodec, dub; char sum[192]; } BestRate;   /* dub: its text names only languages other than the user's audio (and English): left out while anything else can play; mute: its text names only DTS / TrueHD and this TV can't decode it (converted: a soft preference); nodec: its picture won't decode here (AV1 without the decoder): left out while anything else can play */
 /* 0 = the stream is left out (a cam, an uncached debrid file, a thin swarm, above the panel) */
 int  best_rate(const Stream *s, const TvCaps *c, double mbps, double durMin, BestRate *out);
 /* the pick among n streams: the panel's own resolution first, then lower ones, each only among streams the line
@@ -76,6 +76,8 @@ void best_facts(const Stream *s, const TvCaps *c, double mbps, double durMin, Be
 typedef void (*BestStatusCb)(const char *text, void *ud);
 typedef void (*BestDoneCb)(const Stream *s, const BestRate *r, void *ud);
 void best_set_langs(const char *audio, const char *subs); /* the user's languages: streams in them first, ones naming only others last */
+void best_set_orig(const char *iso1);  /* audio "orig": the title's own language (TMDB's "ko"), "" unknown */
+void best_langs_for(const char *vid); /* both, from the settings and TMDB, before picking among vid's streams */
 unsigned best_choose(const char *type, const char *vid, int durMin, BestStatusCb status, BestDoneCb done, void *ud);
 void best_choose_cancel(unsigned tok);
 void best_skip(const char *url);       /* a stream that failed to play: left out of the next choices (until the app restarts) */
