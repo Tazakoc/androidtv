@@ -1,0 +1,199 @@
+name: Release Android TV
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Fix version (e.g. 1.2.17)
+        required: true
+        type: string
+      notes:
+        description: Release notes
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: github.repository == 'Tazakoc/androidtv'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      VER: ${{ inputs.version }}
+    steps:
+      - name: Check release inputs and tag
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HAS_TRAKT: ${{ secrets.TRAKT_CLIENT_ID != '' }}
+          HAS_TMDB: ${{ secrets.TMDB_API_KEY != '' }}
+          HAS_KEYSTORE: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 != '' }}
+        run: |
+          [[ $VER =~ ^[0-9]+\.[0-9]+\.[0-9]{2}$ ]] || { echo "::error::Use the upstream version plus one build digit, e.g. 1.2.17"; exit 1; }
+          [[ $HAS_TRAKT == true ]] || { echo "::error::Missing TRAKT_CLIENT_ID"; exit 1; }
+          [[ $HAS_TMDB == true ]] || { echo "::error::Missing TMDB_API_KEY"; exit 1; }
+          [[ $HAS_KEYSTORE == true ]] || { echo "::error::Missing ANDROID_DEBUG_KEYSTORE_B64"; exit 1; }
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$VER" --jq '.[].ref')
+          if grep -Fxq "refs/tags/v$VER" <<< "$refs"; then
+            echo "::error::Tag v$VER already exists"
+            exit 1
+          fi
+          echo "UP=${VER%?}" >> "$GITHUB_ENV"
+          echo "ORIGIN_BUILD=$RUNNER_TEMP/origin-build" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify the upstream APK and stage its libraries except libmain.so
+        run: |
+          mkdir -p "$ORIGIN_BUILD"
+          apk="stremio-origin-androidtv-$UP.apk"
+          url="https://github.com/stremio-origin/androidtv/releases/download/v$UP/$apk"
+          curl -fsSL "$url" -o "$ORIGIN_BUILD/$apk"
+          curl -fsSL "$url.sha256" -o "$ORIGIN_BUILD/$apk.sha256"
+          want=$(awk '{print $1}' "$ORIGIN_BUILD/$apk.sha256")
+          got=$(sha256sum "$ORIGIN_BUILD/$apk" | awk '{print $1}')
+          [[ $want == "$got" ]] || { echo "::error::Upstream APK checksum mismatch"; exit 1; }
+
+          for abi in arm64-v8a armeabi-v7a; do
+            jni="androidtv/app/src/main/jniLibs/$abi"
+            mkdir -p "$jni"
+            unzip -qjo "$ORIGIN_BUILD/$apk" "lib/$abi/*.so" -x "lib/$abi/libmain.so" -d "$jni"
+            test -s "$jni/libSDL2.so"
+            test -s "$jni/libcurl.so"
+          done
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: tools
+        with:
+          path: |
+            ${{ runner.temp }}/origin-build/downloads
+            ${{ runner.temp }}/origin-build/android/sdk
+          key: atv-linux-x64-jdk-17.0.21.1_2-gradle-8.11.1-tools-13114758-api-36-bt-34.0.0-ndk-27.2.12479018-sdl-2.30.12-curl-8.11.1
+
+      - name: Install JDK 17, Gradle and native headers
+        run: |
+          mkdir -p "$ORIGIN_BUILD"/{downloads,android,src,jdk}
+          cd "$ORIGIN_BUILD/downloads"
+          fetch() {
+            local file=${1##*/}
+            [[ -f $file ]] || curl -fsSL "$1" -o "$file"
+            printf '%s  %s\n' "$2" "$file" | sha256sum -c -
+          }
+          fetch https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/OpenJDK17U-jdk_x64_linux_hotspot_17.0.21.1_2.tar.gz \
+            0b0ac5eab6db6abaec68c9913bcddb31321e5da411c45073d520d9c125e6f7b4
+          fetch https://services.gradle.org/distributions/gradle-8.11.1-bin.zip \
+            f397b287023acdba1e9f6fc5ea72d22dd63669d59ed4a289a29b1a76eee151c6
+          fetch https://github.com/libsdl-org/SDL/releases/download/release-2.30.12/SDL2-2.30.12.tar.gz \
+            ac356ea55e8b9dd0b2d1fa27da40ef7e238267ccf9324704850d5d47375b48ea
+          fetch https://curl.se/download/curl-8.11.1.tar.xz \
+            c7ca7db48b0909743eaef34250da02c19bc61d4f1dcedd6603f109409536ab56
+          tar -xzf OpenJDK17U-jdk_x64_linux_hotspot_17.0.21.1_2.tar.gz --strip-components=1 -C "$ORIGIN_BUILD/jdk"
+          echo "JAVA_HOME=$ORIGIN_BUILD/jdk" >> "$GITHUB_ENV"
+          echo "$ORIGIN_BUILD/jdk/bin" >> "$GITHUB_PATH"
+          unzip -q gradle-8.11.1-bin.zip -d "$ORIGIN_BUILD/android"
+          tar -xzf SDL2-2.30.12.tar.gz -C "$ORIGIN_BUILD/src" SDL2-2.30.12/include
+          tar -xJf curl-8.11.1.tar.xz -C "$ORIGIN_BUILD/src" curl-8.11.1/include/curl
+
+      - name: Install Android SDK 36 and NDK r27c
+        if: steps.tools.outputs.cache-hit != 'true'
+        run: |
+          cd "$ORIGIN_BUILD/downloads"
+          curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip -o tools.zip
+          echo '7ec965280a073311c339e571cd5de778b9975026cfcbe79f2b1cdcb1e15317ee  tools.zip' | sha256sum -c -
+          unzip -q tools.zip -d "$ORIGIN_BUILD/android"
+          sdk="$ORIGIN_BUILD/android/sdk"
+          mkdir -p "$sdk"
+          cp -R "$ANDROID_HOME/licenses" "$sdk/"
+          "$ORIGIN_BUILD/android/cmdline-tools/bin/sdkmanager" --sdk_root="$sdk" \
+            'platforms;android-36' 'build-tools;34.0.0' 'ndk;27.2.12479018'
+
+      - name: Configure the Linux NDK and both ABIs
+        run: |
+          sdk="$ORIGIN_BUILD/android/sdk"
+          ndk="$sdk/ndk/27.2.12479018"
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk" >> "$GITHUB_ENV"
+          echo "NDK=$ndk" >> "$GITHUB_ENV"
+          printf 'sdk.dir=%s\n' "$sdk" > androidtv/local.properties
+          # tools/build.sh hardcodes the macOS host directory inside the NDK.
+          test -x "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          ln -sfn linux-x86_64 "$ndk/toolchains/llvm/prebuilt/darwin-x86_64"
+
+          # libmain links SDL2 and opens curl at runtime. Both ship in the verified APK.
+          for abi in arm64-v8a armeabi-v7a; do
+            deps="build/atv-$abi/deps"
+            mkdir -p "$deps"/{include,lib}
+            ln -s "$ORIGIN_BUILD/src/SDL2-2.30.12/include" "$deps/include/SDL2"
+            ln -s "$ORIGIN_BUILD/src/curl-8.11.1/include/curl" "$deps/include/curl"
+            cp "androidtv/app/src/main/jniLibs/$abi/libSDL2.so" "$deps/lib/"
+          done
+
+      - name: Prepare build settings
+        env:
+          TRAKT_CLIENT_ID: ${{ secrets.TRAKT_CLIENT_ID }}
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          CRASH_URL: ${{ secrets.CRASH_URL }}
+        run: |
+          umask 077
+          for key in TRAKT_CLIENT_ID TMDB_API_KEY CRASH_URL; do
+            value=${!key}
+            [[ -n $value ]] || continue
+            [[ $value != *$'\n'* && $value != *$'\r'* ]] || { echo "::error::$key must be one line" >&2; exit 1; }
+            printf '%s=%s\n' "$key" "$value"
+          done > "$ORIGIN_BUILD/keys.env"
+
+      - name: Build libmain for both ABIs
+        run: |
+          tools/build.sh atv-arm64
+          tools/build.sh atv-armv7
+          for abi in arm64-v8a armeabi-v7a; do
+            cp "build/atv-$abi/libmain.so" "androidtv/app/src/main/jniLibs/$abi/"
+          done
+
+      - name: Restore the Fix debug signing key
+        env:
+          ANDROID_DEBUG_KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}
+        run: |
+          umask 077
+          mkdir -p "$HOME/.android"
+          printf '%s' "$ANDROID_DEBUG_KEYSTORE_B64" | base64 -d > "$HOME/.android/debug.keystore"
+          test -s "$HOME/.android/debug.keystore" || { echo "::error::Empty debug keystore"; exit 1; }
+          echo "ANDROID_USER_HOME=$HOME/.android" >> "$GITHUB_ENV"
+
+      - name: Assemble and verify the Fix APK
+        run: |
+          export SB_VERSION="$VER"
+          "$ORIGIN_BUILD/android/gradle-8.11.1/bin/gradle" -p androidtv assembleDebug --console=plain -q
+          mkdir -p dist
+          file="stremio-origin-androidtv-$VER.apk"
+          cp androidtv/app/build/outputs/apk/debug/app-debug.apk "dist/$file"
+          cd dist
+          tools="$ANDROID_HOME/build-tools/34.0.0"
+          # The certificate of the installed Fix app (v1.2.16): any other key can't update it in place.
+          "$tools/apksigner" verify --print-certs "$file" \
+            | grep -Fx 'Signer #1 certificate SHA-256 digest: 834c8af057aa82832c99f0ee3cb3d4a13b52e1090f9ddac6bcb31bcb4ddb757d'
+          IFS=. read -r a b c <<< "$VER"
+          code=$((10#$a * 10000 + 10#$b * 100 + 10#$c))
+          "$tools/aapt" dump badging "$file" | grep -F "package: name='app.stremioorigin.tv.fix' versionCode='$code' versionName='$VER'"
+          for abi in arm64-v8a armeabi-v7a; do
+            unzip -tq "$file" "lib/$abi/libmain.so"
+          done
+          sha256sum "$file" > "$file.sha256"
+          echo "ASSET=$file" >> "$GITHUB_ENV"
+
+      - name: Publish to this fork
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          # Creating the ref atomically also rejects a tag created during the build.
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" --silent \
+            -f "ref=refs/tags/v$VER" -f "sha=$GITHUB_SHA"
+          gh release create "v$VER" "dist/$ASSET" "dist/$ASSET.sha256" \
+            --repo "$GITHUB_REPOSITORY" --latest --verify-tag --target "$GITHUB_SHA" \
+            --title "Stremio Origin Fix $VER" --notes "${NOTES:-Based on Stremio Origin $UP.}"
