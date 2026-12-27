@@ -278,7 +278,7 @@ void accent_scope(const char *id, const char *poster, const char *logo) {
 }
 
 /* ---- toast ---- */
-static char toastMsg[256], toastKey[32]; static double toastUntil; static Tween toastA; static int toastOn, toastKind; static Timer1 toastNew;
+static char toastMsg[256], toastKey[32]; static double toastUntil; static Tween toastA; static int toastOn, toastKind, toastTop; static Timer1 toastNew;
 /* the icon a notice carries: working on it (ends in an ellipsis), something went wrong, or done. Read from the
    English text (screens pass it translated: looked up back) */
 enum { TK_NONE, TK_WORK, TK_ERR, TK_OK, TK_PHONE };
@@ -297,10 +297,12 @@ void toast(const char *msg, int ms, const char *key) {
   fprintf(stderr, "[toast] %s\n", msg); /* the kept log shows what the screen said */
   if (toastOn && strcmp(toastMsg, msg)) timer_start(&toastNew, 0.25f); /* a new message over an old one: the words fade in, the card stays */
   snprintf(toastMsg, sizeof toastMsg, "%s", msg); snprintf(toastKey, sizeof toastKey, "%s", key ? key : ""); toastKind = key && *key ? TK_NONE : toast_kind_of(msg);
+  toastTop = player_open(); /* (kept as the notice was said: the card never jumps when the player closes under it) */
   toastUntil = NOW + (ms > 0 ? ms : 2600) / 1000.0; if (!toastOn) { toastOn = 1; tween_to(&toastA, 1, 0.4f, EASE_CSS_EASE); }
 }
 /* notices (one style everywhere): an opaque card, bottom centre; it comes up from below and goes back down (a calm
-   'ease': a notice is read, not chased); a leading mark says what it is (working, done, failed); a key badge in the
+   'ease': a notice is read, not chased). Over the player it is top right instead, under the clock and the time it
+   ends, clear of the subtitles and the trays (the player's own layout is not mirrored, so in every language); a leading mark says what it is (working, done, failed); a key badge in the
    keycap style of the hints */
 static void toast_tick(float dt) { tween_tick(&toastA, dt); timer_tick(&toastNew, dt); if (toastOn && NOW >= toastUntil) { toastOn = 0; tween_to(&toastA, 0, 0.3f, EASE_CSS_EASE); } }
 static void toast_draw(void) {
@@ -308,8 +310,8 @@ static void toast_draw(void) {
   int rtl = app_rtl(); float tw = text_width(toastMsg, 26, 600, -0.1f), keyW = 0, kindW = toastKind ? 26 + 16 - 6 : 0;
   int keyG = !strcmp(toastKey, "\001back"), liveG = !strcmp(toastKey, "\002live"); /* the remote's Back key, drawn; a red LIVE chip */
   if (toastKey[0]) keyW = keyG ? 38 + 14 - 6 : liveG ? 26 + text_width(T("LIVE"), 20, 800, 1.2f) + 14 - 6 : 24 + text_width(toastKey, 21, 600, 0) + 14 - 6;
-  float w = 56 + kindW + keyW + tw, h = 72, x = SB_W / 2 - w / 2, y = SB_H - 64 - h + 36 * (1 - a);
-  { extern int welcome_is_open(void), supportcard_covers(void), crashcard_covers(void); if (welcome_is_open() || supportcard_covers() || crashcard_covers()) y -= 92; } /* (with the guide or the support card up, fading in too: above their footer of hints, never on it) */
+  float w = 56 + kindW + keyW + tw, h = 72, x = toastTop ? SB_W - 46 - w : SB_W / 2 - w / 2, y = toastTop ? 160 - 36 * (1 - a) : SB_H - 64 - h + 36 * (1 - a);
+  { extern int welcome_is_open(void), supportcard_covers(void), crashcard_covers(void); if (!toastTop && (welcome_is_open() || supportcard_covers() || crashcard_covers())) y -= 92; } /* (with the guide or the support card up, fading in too: above their footer of hints, never on it) */
   gfx_opacity_push(a);
   gfx_shadow(x, y + 16, w, h, 18, 40, BLACK_A(115));
   gfx_rrect(x, y, w, h, 18, RGB(0x1f, 0x1c, 0x28)); gfx_ring(x, y, w, h, 18, 1, WHITE_A(15));

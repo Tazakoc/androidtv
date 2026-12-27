@@ -913,9 +913,11 @@ static void sync_tick(void) {
     SY.quick = 0;
     SplitMap m = r.map; if (m.n < 2) { memset(&m, 0, sizeof m); m.n = 1; m.f = r.f; m.d[0] = r.d; } /* (one shift: one part) */
     double at = video_time(), sh = at - subsplit_unmap(&m, at); /* the shift where it is watched (a speed fix moves it along the film; a break: the part the playhead is in) */
+    double rate, here = sh - (at - sync_map(at, &rate) + P.subDelay); /* how far the lines move now where it is watched, from what is on screen */
     double moved = 0; int orig = SY.base && SY.nbase == P.ncues; /* how far any line would move from where it is now (a break further on counts too) */
     for (int i = 0; i < P.ncues; i++) { double o = orig ? SY.base[2 * i] : P.cues[i].s, v = o * m.f + m.d[subsplit_seg(&m, o)]; if (fabs(v - P.cues[i].s) > moved) moved = fabs(v - P.cues[i].s); }
     if (SY.quiet && (P.subDelay != 0 || moved < 0.5)) { fprintf(stderr, "[sync] (by itself) %s: left as it is\n", P.subDelay != 0 ? "a delay was set meanwhile" : "already in sync"); sync_end(""); return; }
+    if (P.subDelay == 0 && moved < 0.05) { sync_end(T("Already in sync")); return; } /* (asked for, nothing to move: said on the row, no notice) */
     if (!SY.base || SY.nbase != P.ncues) { free(SY.base); SY.base = malloc((size_t)(P.ncues ? P.ncues : 1) * 2 * sizeof *SY.base); SY.nbase = SY.base ? P.ncues : 0;
       for (int i = 0; i < SY.nbase; i++) { SY.base[2 * i] = P.cues[i].s; SY.base[2 * i + 1] = P.cues[i].e; } }
     if (!SY.base) { sync_end(T("Couldn’t sync")); return; }
@@ -923,8 +925,9 @@ static void sync_tick(void) {
     P.subDelay = 0;
     char n[24]; snprintf(n, sizeof n, "%s%.1f", sh >= 0 ? "+" : "", sh); int spd = fabs(m.f - 1) > 0.001, brk = m.n >= 2; char st[160], tt[200];
     snprintf(st, sizeof st, "%s %s%s%s%s%s", T("Synced"), T1("{n} s", "n", n), spd ? "  ·  " : "", spd ? T("speed fixed") : "", brk ? "  ·  " : "", brk ? T("breaks fixed") : "");
+    snprintf(n, sizeof n, "%s%.1f", here >= 0 ? "+" : "", here);
     snprintf(tt, sizeof tt, "%s%s%s", T1("Subtitles synced {n} s", "n", n), brk ? "  ·  " : "", brk ? T("breaks fixed") : "");
-    int q = SY.quiet; SY.quiet = 0; sync_end(st); toast(q ? tt : SY.st, 3000, NULL); return; }
+    SY.quiet = 0; sync_end(st); if (fabs(here) >= 0.05) toast(tt, 3000, NULL); return; } /* (only lines further on moved: the row alone) */
   if (now_() < SY.nextAt) return; SY.nextAt = now_() + 0.5;
   /* waiting for the file's own lines near the playhead */
   int st = mkv ? mkv_state(mkv) : MKV_FALLBACK, listed = mkv && st != MKV_FALLBACK && mkv_listed(mkv);
